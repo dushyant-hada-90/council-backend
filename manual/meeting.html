@@ -1,0 +1,495 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Council — Dev Meeting Harness</title>
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, sans-serif; }
+    body { margin: 0; background: #0f1117; color: #e5e7eb; }
+    main { max-width: 960px; margin: 0 auto; padding: 1.5rem; }
+    h1 { font-size: 1.4rem; margin-bottom: 0.25rem; }
+    .muted { color: #9ca3af; font-size: 0.9rem; }
+    section { background: #1a1d27; border: 1px solid #2d3348; border-radius: 10px; padding: 1rem; margin: 1rem 0; }
+    label { display: block; font-size: 0.85rem; color: #9ca3af; margin-bottom: 0.25rem; }
+    input, textarea, button { font: inherit; }
+    input, textarea { width: 100%; box-sizing: border-box; background: #0f1117; color: #e5e7eb; border: 1px solid #374151; border-radius: 8px; padding: 0.6rem; }
+    textarea { min-height: 90px; resize: vertical; }
+    button { background: #3b82f6; color: white; border: 0; border-radius: 8px; padding: 0.6rem 1rem; cursor: pointer; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    button.secondary { background: #374151; }
+    button.danger { background: #dc2626; }
+    .row { display: flex; gap: 0.75rem; flex-wrap: wrap; align-items: end; }
+    .row > * { flex: 1; min-width: 180px; }
+    .status { font-weight: 600; }
+    .ok { color: #34d399; }
+    .warn { color: #fbbf24; }
+    .err { color: #f87171; }
+    #pttBtn { width: 100%; font-size: 1.1rem; padding: 1rem; margin-top: 0.5rem; }
+    #pttBtn.active { background: #dc2626; }
+    #transcript { min-height: 160px; white-space: pre-wrap; font-size: 0.92rem; line-height: 1.45; }
+    #log { max-height: 200px; overflow: auto; font-family: ui-monospace, monospace; font-size: 0.75rem; color: #9ca3af; }
+    .agent { border-left: 3px solid #3b82f6; padding-left: 0.5rem; margin: 0.35rem 0; }
+    .banner { background: #422006; border: 1px solid #b45309; color: #fde68a; padding: 0.6rem 0.8rem; border-radius: 8px; margin-bottom: 0.75rem; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Dev Meeting Harness</h1>
+    <p class="muted">Backend engineer smoke test: plan agents → create guest meeting → WebSocket PTT.</p>
+
+    <section>
+      <div class="row">
+        <div>
+          <label for="apiBase">API base URL</label>
+          <input id="apiBase" value="" placeholder="http://localhost:8000/api/v1" />
+        </div>
+        <div>
+          <label for="wsBase">WebSocket base URL</label>
+          <input id="wsBase" value="" placeholder="ws://localhost:8000/ws" />
+        </div>
+      </div>
+    </section>
+
+    <section id="stepPlan">
+      <h2>1. Plan advisors</h2>
+      <label for="prompt">Discussion prompt</label>
+      <textarea id="prompt">I'm considering leaving my job to start a SaaS company. I want advisors to help me think through risks, funding, and go-to-market.</textarea>
+      <div class="row" style="margin-top:0.75rem">
+        <button id="planBtn">Plan agents</button>
+      </div>
+      <p id="planStatus" class="status muted"></p>
+      <div id="agentList"></div>
+    </section>
+
+    <section id="stepMeet" hidden>
+      <h2>2. Start meeting</h2>
+      <label for="participantName">Your name</label>
+      <input id="participantName" value="Dev Tester" maxlength="40" />
+      <div class="row" style="margin-top:0.75rem">
+        <button id="startBtn">Create guest meeting &amp; connect</button>
+      </div>
+      <p id="meetStatus" class="status muted"></p>
+    </section>
+
+    <section id="stepRoom" hidden>
+      <h2>3. Live room</h2>
+      <div id="audioBanner" class="banner" hidden>Click anywhere or hold PTT to enable audio playback.</div>
+      <p>Status: <span id="roomStatus" class="status muted">connecting…</span></p>
+      <p class="muted">Hold button or <kbd>Space</kbd> to talk. Release to send for transcription.</p>
+      <button id="pttBtn" disabled>Hold to talk</button>
+      <div class="row" style="margin-top:0.75rem">
+        <button id="endBtn" class="danger" disabled>End meeting</button>
+      </div>
+      <h3>Transcript</h3>
+      <div id="transcript"></div>
+    </section>
+
+    <section>
+      <h3>Event log</h3>
+      <div id="log"></div>
+    </section>
+  </main>
+
+  <script>
+    const SAMPLE_RATE = 24000;
+    const PCM_BYTES_PER_MS = 48;
+
+    let planned = null;
+    let meetingId = null;
+    let guestToken = null;
+    let guestSessionId = localStorage.getItem("guest_session_id") || crypto.randomUUID();
+    localStorage.setItem("guest_session_id", guestSessionId);
+
+    let ws = null;
+    let audioCtx = null;
+    let micStream = null;
+    let processor = null;
+    let captureRate = SAMPLE_RATE;
+    let isPTT = false;
+    let pttBytes = 0;
+    let agents = [];
+    let playoutEpoch = 0;
+    let playoutBlocked = false;
+    let nextPlayTime = 0;
+    let activeSources = [];
+
+    const els = {
+      apiBase: document.getElementById("apiBase"),
+      wsBase: document.getElementById("wsBase"),
+      prompt: document.getElementById("prompt"),
+      planBtn: document.getElementById("planBtn"),
+      planStatus: document.getElementById("planStatus"),
+      agentList: document.getElementById("agentList"),
+      stepMeet: document.getElementById("stepMeet"),
+      participantName: document.getElementById("participantName"),
+      startBtn: document.getElementById("startBtn"),
+      meetStatus: document.getElementById("meetStatus"),
+      stepRoom: document.getElementById("stepRoom"),
+      roomStatus: document.getElementById("roomStatus"),
+      pttBtn: document.getElementById("pttBtn"),
+      endBtn: document.getElementById("endBtn"),
+      transcript: document.getElementById("transcript"),
+      log: document.getElementById("log"),
+      audioBanner: document.getElementById("audioBanner"),
+    };
+
+    (function initUrls() {
+      const origin = window.location.origin;
+      if (!els.apiBase.value) els.apiBase.value = origin + "/api/v1";
+      if (!els.wsBase.value) {
+        const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+        els.wsBase.value = proto + "//" + window.location.host + "/ws";
+      }
+    })();
+
+    function log(msg) {
+      const line = document.createElement("div");
+      line.textContent = new Date().toISOString().slice(11, 19) + " " + msg;
+      els.log.prepend(line);
+    }
+
+    function guestHeaders() {
+      return {
+        "Content-Type": "application/json",
+        "X-Guest-Session-Id": guestSessionId,
+        "X-Guest-Fingerprint": fingerprint(),
+      };
+    }
+
+    function fingerprint() {
+      const raw = [navigator.userAgent, screen.width, screen.height, Intl.DateTimeFormat().resolvedOptions().timeZone].join("|");
+      let hash = 0;
+      for (let i = 0; i < raw.length; i++) hash = (hash << 5) - hash + raw.charCodeAt(i) | 0;
+      return "fp_" + Math.abs(hash);
+    }
+
+    function downsample(input, fromRate, toRate) {
+      if (fromRate === toRate) return input;
+      const ratio = fromRate / toRate;
+      const outLen = Math.floor(input.length / ratio);
+      const out = new Float32Array(outLen);
+      for (let i = 0; i < outLen; i++) out[i] = input[Math.floor(i * ratio)] || 0;
+      return out;
+    }
+
+    function float32ToPcm16(samples) {
+      const buf = new ArrayBuffer(samples.length * 2);
+      const view = new DataView(buf);
+      for (let i = 0; i < samples.length; i++) {
+        const s = Math.max(-1, Math.min(1, samples[i]));
+        view.setInt16(i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+      }
+      return buf;
+    }
+
+    function appendTranscript(speaker, text, color) {
+      const div = document.createElement("div");
+      div.className = "agent";
+      div.style.borderColor = color || "#3b82f6";
+      div.textContent = speaker + ": " + text;
+      els.transcript.appendChild(div);
+      els.transcript.scrollTop = els.transcript.scrollHeight;
+    }
+
+    async function fetchActiveMeeting() {
+      const res = await fetch(els.apiBase.value.replace(/\/$/, "") + "/guest/meetings/active", {
+        headers: guestHeaders(),
+      });
+      if (!res.ok) return null;
+      const data = await res.json();
+      return data.active ? data : null;
+    }
+
+    async function loadTranscriptHistory() {
+      if (!meetingId || !guestToken) return;
+      const url = els.apiBase.value.replace(/\/$/, "") + "/guest/transcripts/" + encodeURIComponent(meetingId)
+        + "?token=" + encodeURIComponent(guestToken);
+      const res = await fetch(url, { headers: guestHeaders() });
+      if (!res.ok) return;
+      const data = await res.json();
+      for (const m of data.messages || []) {
+        const color = m.speaker_type === "human" ? "#60a5fa" : (agents.find(a => a.name === m.speaker_name)?.color || "#a78bfa");
+        appendTranscript(m.speaker_name || m.speaker_id, m.message, color);
+      }
+    }
+
+    function persistMeeting() {
+      sessionStorage.setItem("council_meeting", JSON.stringify({ meetingId, guestToken }));
+    }
+
+    async function ensureAudioRunning() {
+      if (!audioCtx) return false;
+      if (audioCtx.state === "suspended") {
+        els.audioBanner.hidden = false;
+        try { await audioCtx.resume(); } catch { return false; }
+      }
+      if (audioCtx.state === "running") {
+        els.audioBanner.hidden = true;
+        return true;
+      }
+      return false;
+    }
+
+    async function enterRoom(data, { resumed = false } = {}) {
+      meetingId = data.meetingId;
+      guestToken = data.guestToken;
+      if (data.guestSessionId) {
+        guestSessionId = data.guestSessionId;
+        localStorage.setItem("guest_session_id", guestSessionId);
+      }
+      persistMeeting();
+      agents = (data.agents || []).map(a => ({ id: a.id, name: a.name, color: a.color || "#3b82f6" }));
+      if (data.participantName) els.participantName.value = data.participantName;
+      els.stepMeet.hidden = false;
+      els.stepRoom.hidden = false;
+      els.meetStatus.textContent = (resumed ? "Resumed" : "Meeting") + " " + meetingId;
+      els.meetStatus.className = "status ok";
+      if (agents.length) {
+        els.agentList.innerHTML = agents.map(a =>
+          `<div class="agent" style="border-color:${a.color}"><strong>${a.name}</strong></div>`
+        ).join("");
+        els.stepMeet.hidden = false;
+      }
+      await initAudio();
+      connectWs();
+      if (resumed) await loadTranscriptHistory();
+      log(resumed ? "resumed active meeting" : "entered meeting");
+    }
+
+    async function tryResumeOnLoad() {
+      const active = await fetchActiveMeeting();
+      if (!active) return false;
+      await enterRoom(active, { resumed: true });
+      return true;
+    }
+
+  async function planAgents() {
+      els.planBtn.disabled = true;
+      els.planStatus.textContent = "Planning…";
+      els.planStatus.className = "status muted";
+      try {
+        const res = await fetch(els.apiBase.value.replace(/\/$/, "") + "/guest/plan-agents", {
+          method: "POST",
+          headers: guestHeaders(),
+          body: JSON.stringify({ prompt: els.prompt.value.trim() }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || data.error || res.statusText);
+        planned = data;
+        els.planStatus.textContent = "Planned " + data.agents.length + " advisors.";
+        els.planStatus.className = "status ok";
+        els.agentList.innerHTML = data.agents.map(a =>
+          `<div class="agent" style="border-color:${a.color}"><strong>${a.name}</strong> — ${a.roleSummary || a.description || ""}</div>`
+        ).join("");
+        els.stepMeet.hidden = false;
+      } catch (e) {
+        els.planStatus.textContent = String(e.message || e);
+        els.planStatus.className = "status err";
+      } finally {
+        els.planBtn.disabled = false;
+      }
+    }
+
+    async function startMeeting() {
+      if (!planned) return;
+      els.startBtn.disabled = true;
+      els.meetStatus.textContent = "Creating meeting…";
+      try {
+        const res = await fetch(els.apiBase.value.replace(/\/$/, "") + "/guest/meetings", {
+          method: "POST",
+          headers: guestHeaders(),
+          body: JSON.stringify({
+            originalPrompt: els.prompt.value.trim(),
+            refinedPrompt: planned.refinedPrompt,
+            participantName: els.participantName.value.trim(),
+            topic: planned.topic,
+            goal: planned.goal,
+            context: planned.context,
+            instructions: planned.instructions,
+            agents: planned.agents.map(a => ({
+              name: a.name,
+              systemPrompt: a.systemPrompt,
+              roleSummary: a.roleSummary,
+              description: a.description || a.roleSummary,
+              personality_slug: a.personality_slug || null,
+            })),
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail?.error || data.detail || res.statusText);
+        await enterRoom(data, { resumed: !!data.resumed });
+      } catch (e) {
+        els.meetStatus.textContent = String(e.message || e);
+        els.meetStatus.className = "status err";
+        els.startBtn.disabled = false;
+      }
+    }
+
+    function stopPlayback(epoch) {
+      for (const s of activeSources) { try { s.stop(); } catch {} }
+      activeSources = [];
+      nextPlayTime = audioCtx ? audioCtx.currentTime : 0;
+      if (epoch !== undefined) { playoutEpoch = epoch; playoutBlocked = false; }
+      else playoutBlocked = true;
+    }
+
+    async function handleAudioFrame(buf) {
+      if (buf.byteLength <= 3 || playoutBlocked) return;
+      const view = new DataView(buf);
+      const agentIndex = view.getUint8(0);
+      const epoch = view.getUint16(1, true);
+      if (epoch !== playoutEpoch) return;
+      if (!await ensureAudioRunning()) return;
+      const count = Math.floor((buf.byteLength - 3) / 2);
+      if (!count) return;
+      const floats = new Float32Array(count);
+      for (let i = 0; i < count; i++) floats[i] = view.getInt16(3 + i * 2, true) / 32768;
+      const buffer = audioCtx.createBuffer(1, count, SAMPLE_RATE);
+      buffer.copyToChannel(floats, 0);
+      const source = audioCtx.createBufferSource();
+      source.buffer = buffer;
+      source.connect(audioCtx.destination);
+      const now = audioCtx.currentTime;
+      const ahead = nextPlayTime <= now ? 0.35 : 0.2;
+      const start = Math.max(now + ahead, nextPlayTime || now + ahead);
+      try { source.start(start); } catch { return; }
+      activeSources.push(source);
+      source.onended = () => {
+        const idx = activeSources.indexOf(source);
+        if (idx >= 0) activeSources.splice(idx, 1);
+      };
+      nextPlayTime = start + buffer.duration;
+      const agent = agents[agentIndex];
+      if (agent) log("audio " + agent.name + " " + buffer.duration.toFixed(2) + "s");
+    }
+
+    function handleControl(msg) {
+      log("JSON " + msg.type);
+      switch (msg.type) {
+        case "ROOM_READY":
+          agents = msg.agents || [];
+          playoutEpoch = msg.playoutEpoch ?? 0;
+          playoutBlocked = false;
+          ensureAudioRunning();
+          els.roomStatus.textContent = "connected — " + agents.length + " agents";
+          els.roomStatus.className = "status ok";
+          els.pttBtn.disabled = false;
+          els.endBtn.disabled = false;
+          break;
+        case "TRANSCRIPT_DELTA":
+          break;
+        case "TRANSCRIPT":
+          if (msg.agentId === "human") {
+            appendTranscript(msg.agentName || "You", msg.text, "#60a5fa");
+          } else if (msg.text && !msg.partial) {
+            const agent = agents.find(a => a.id === msg.agentId) || agents.find(a => a.name === msg.agentName);
+            appendTranscript(msg.agentName || msg.agentId, msg.text, agent?.color || "#a78bfa");
+          }
+          break;
+        case "HUMAN_TURN_READY":
+          els.roomStatus.textContent = "your turn";
+          break;
+        case "STOP_CLIENT_AUDIO":
+          stopPlayback(msg.epoch);
+          break;
+        case "AUDIO_LIMIT_WARNING":
+          els.roomStatus.textContent = "audio limit warning: " + msg.remainingSeconds + "s left";
+          els.roomStatus.className = "status warn";
+          break;
+        case "MEETING_ENDED":
+          els.roomStatus.textContent = "meeting ended";
+          els.pttBtn.disabled = true;
+          sessionStorage.removeItem("council_meeting");
+          break;
+      }
+    }
+
+    function connectWs() {
+      const url = els.wsBase.value.replace(/\/$/, "") + "?meetingId=" + encodeURIComponent(meetingId) + "&token=" + encodeURIComponent(guestToken);
+      ws = new WebSocket(url);
+      ws.binaryType = "arraybuffer";
+      ws.onopen = () => log("ws open");
+      ws.onclose = (ev) => log("ws close " + ev.code + " " + (ev.reason || ""));
+      ws.onerror = () => {
+        els.roomStatus.textContent = "websocket error";
+        els.roomStatus.className = "status err";
+      };
+      ws.onmessage = (ev) => {
+        if (ev.data instanceof ArrayBuffer) handleAudioFrame(ev.data);
+        else {
+          try { handleControl(JSON.parse(ev.data)); } catch {}
+        }
+      };
+    }
+
+    async function initAudio() {
+      if (audioCtx) return;
+      audioCtx = new AudioContext({ sampleRate: SAMPLE_RATE });
+      captureRate = audioCtx.sampleRate;
+      if (audioCtx.state === "suspended") {
+        els.audioBanner.hidden = false;
+        const resume = () => ensureAudioRunning();
+        ["click", "keydown", "touchstart"].forEach(ev => document.addEventListener(ev, resume, { capture: true }));
+      }
+      micStream = await navigator.mediaDevices.getUserMedia({
+        audio: { channelCount: { ideal: 1 }, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
+      const src = audioCtx.createMediaStreamSource(micStream);
+      processor = audioCtx.createScriptProcessor(4096, 1, 1);
+      processor.onaudioprocess = (e) => {
+        if (!isPTT || !ws || ws.readyState !== WebSocket.OPEN) return;
+        const input = e.inputBuffer.getChannelData(0);
+        const samples = downsample(input, captureRate, SAMPLE_RATE);
+        const pcm = float32ToPcm16(samples);
+        pttBytes += pcm.byteLength;
+        ws.send(pcm);
+      };
+      src.connect(processor);
+      const silent = audioCtx.createGain();
+      silent.gain.value = 0;
+      processor.connect(silent);
+      silent.connect(audioCtx.destination);
+    }
+
+    function startPTT() {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      ensureAudioRunning();
+      stopPlayback();
+      isPTT = true;
+      pttBytes = 0;
+      els.pttBtn.classList.add("active");
+      els.pttBtn.textContent = "Release to send";
+      ws.send(JSON.stringify({ type: "START_SPEECH" }));
+    }
+
+    function endPTT() {
+      if (!isPTT) return;
+      isPTT = false;
+      els.pttBtn.classList.remove("active");
+      els.pttBtn.textContent = "Hold to talk";
+      ws.send(JSON.stringify({ type: "END_SPEECH", captureSampleRate: captureRate }));
+      log("sent speech " + (pttBytes / PCM_BYTES_PER_MS / 1000).toFixed(1) + "s");
+    }
+
+    function endMeeting() {
+      if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "END_MEETING" }));
+    }
+
+    els.planBtn.addEventListener("click", () => planAgents());
+    els.startBtn.addEventListener("click", () => startMeeting());
+    els.endBtn.addEventListener("click", endMeeting);
+
+    els.pttBtn.addEventListener("mousedown", startPTT);
+    els.pttBtn.addEventListener("mouseup", endPTT);
+    els.pttBtn.addEventListener("mouseleave", endPTT);
+    els.pttBtn.addEventListener("touchstart", (e) => { e.preventDefault(); startPTT(); }, { passive: false });
+    els.pttBtn.addEventListener("touchend", (e) => { e.preventDefault(); endPTT(); });
+
+    window.addEventListener("keydown", (e) => { if (e.code === "Space" && !e.repeat) { e.preventDefault(); startPTT(); } });
+    window.addEventListener("keyup", (e) => { if (e.code === "Space") { e.preventDefault(); endPTT(); } });
+
+    tryResumeOnLoad().catch((e) => log("resume check failed: " + (e.message || e)));
+  </script>
+</body>
+</html>
